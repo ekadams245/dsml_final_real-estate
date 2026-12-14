@@ -1,0 +1,7 @@
+check,value
+Training sales,5646
+Test sales,2420
+Best model: test R²,0.691
+Best model: typical error (thousand NT$ per m²),50.5
+5-fold cross-validation: average R²,0.677
+Forecast of Q3 2026 from the three quarters before: R²,0.703

@@ -1,0 +1,11 @@
+number,value
+First variable picked by forward selection,district
+Da'an premium vs Beitou (%),80
+Zhongzheng premium (%),59
+Songshan premium (%),53
+Xinyi premium (%),52
+m² for NT$15M in Beitou,86
+m² for NT$15M in Da'an,48
+Space ratio Beitou / Da'an,1.8
+"Bootstrap 95% interval for the ratio, low",1.75
+"Bootstrap 95% interval for the ratio, high",1.84

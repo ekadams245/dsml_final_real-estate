@@ -1,0 +1,443 @@
+---
+title: "Slide 7: Model training"
+subtitle: "How we tested and chose the model behind our recommendations"
+format:
+  html:
+    embed-resources: true
+    toc: true
+execute:
+  warning: false
+  message: false
+---
+
+## Step 1. Load the clean data
+
+```{r}
+library(tidyverse)
+library(broom)   
+library(car)     
+library(FNN)     
+
+Homes = read_csv("../cleaning/taipei_homes_clean.csv")
+Homes = Homes %>%
+  mutate(district = factor(district),
+         building_type = factor(building_type),
+         quarter = factor(quarter, levels = c("Q4/2025", "Q1/2026", "Q2/2026", "Q3/2026")))
+
+nrow(Homes)
+glimpse(Homes)
+
+dir.create("slide7-outputs", showWarnings = FALSE)
+```
+
+## Step 2. The 70/30 split
+
+`set.seed(42)` makes the random split the same every time we run the notebook.
+
+```{r}
+set.seed(42)
+train_rows = sample(nrow(Homes), round(0.7 * nrow(Homes)))
+Train = Homes[train_rows, ]
+Test  = Homes[-train_rows, ]
+
+nrow(Train)   
+nrow(Test)    
+```
+
+```{r}
+t.test(Train$price_m2, Test$price_m2)
+```
+
+A picture of the split for the slide:
+
+```{r}
+Split = tibble(set = c("Training: the models learn here", "Test: hidden until the end"),
+               sales = c(nrow(Train), nrow(Test)))
+Split
+
+ggplot(Split, aes(x = "", y = sales, fill = set)) +
+  geom_col(width = 0.4) +
+  geom_text(aes(label = paste0(sales, " sales")), position = position_stack(vjust = 0.5),
+            color = "white", size = 5) +
+  coord_flip() +
+  scale_fill_manual(values = c("Training: the models learn here" = "#1f3a5f",
+                               "Test: hidden until the end" = "#f47230")) +
+  labs(title = "70% to train, 30% to test", x = NULL, y = NULL, fill = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom", axis.text = element_blank(), panel.grid = element_blank())
+ggsave("slide7-outputs/fig_train_test_split.png", width = 8, height = 2.8, bg = "white")
+```
+
+## Step 3. Model 1: simple regression
+
+```{r}
+m1 = lm(price_m2 ~ age, data = Train)
+summary(m1)
+```
+
+## Step 4. Model 2: multiple regression
+
+##**Why:** price depends on many things at once. With all 11 variables, each coefficient is the effect "with everything else equal".
+
+```{r}
+m2 = lm(price_m2 ~ age + area_m2 + floor + floors_total + rooms + baths + managed +
+          parking + district + building_type + quarter, data = Train)
+summary(m2)
+```
+
+##Check the assumptions** The residuals should be an even band around 0.Note - the errors get bigger for more expensive homes.
+
+```{r}
+Resid_m2 = tibble(fitted = fitted(m2), residual = resid(m2))
+
+ggplot(Resid_m2, aes(x = fitted, y = residual)) +
+  geom_point(alpha = 0.15, color = "#1f3a5f") +
+  geom_hline(yintercept = 0, color = "#f47230") +
+  labs(title = "Model 2: the residuals fan out", x = "fitted values", y = "residuals") +
+  theme_minimal()
+ggsave("slide7-outputs/fig_residuals_model2.png", width = 6, height = 4.5, bg = "white")
+```
+
+Multicollinearity: the rule from class is that a VIF of 10 or more is a problem. None is.
+
+```{r}
+vif(m2)
+```
+
+## Step 5. Model 3: log(price) and log(area)
+
+**Why:** taking the log of the price fixes the fan shape from Model 2. A coefficient now means
+a **percent** change in price. 
+
+```{r}
+m3 = lm(log(price_m2) ~ age + log(area_m2) + floor + floors_total + rooms + baths + managed +
+          parking + district + building_type + quarter, data = Train)
+summary(m3)
+
+Resid_m3 = tibble(fitted = fitted(m3), residual = resid(m3))
+ggplot(Resid_m3, aes(x = fitted, y = residual)) +
+  geom_point(alpha = 0.15, color = "#1f3a5f") +
+  geom_hline(yintercept = 0, color = "#f47230") +
+  labs(title = "Model 3: an even band after the log", x = "fitted values (log)", y = "residuals") +
+  theme_minimal()
+ggsave("slide7-outputs/fig_residuals_model3.png", width = 6, height = 4.5, bg = "white")
+```
+
+## Step 6. Model 4: curves and interactions
+
+**Why:** price probably does not fall in a straight line as a building gets older, and age may
+matter differently for different building types. In the Chapter 3 lab we added `I(lstat^2)` and
+`lstat * age` and tested them with `anova()`. We do the same here.
+
+We try six extra terms, one at a time. We **keep a term only if both tests agree**:
+
+- the F-test (`anova`) is significant, and
+- the BIC goes down (lower BIC = better model, with a penalty for extra terms).
+
+```{r}
+m3_age2      = update(m3, . ~ . + I(age^2))
+m3_floor2    = update(m3, . ~ . + I(floor^2))
+m3_dist_age  = update(m3, . ~ . + district:age)
+m3_type_age  = update(m3, . ~ . + building_type:age)
+m3_dist_type = update(m3, . ~ . + district:building_type)
+m3_park_area = update(m3, . ~ . + parking:log(area_m2))
+
+anova(m3, m3_age2)
+anova(m3, m3_floor2)
+anova(m3, m3_dist_age)
+anova(m3, m3_type_age)
+anova(m3, m3_dist_type)
+anova(m3, m3_park_area)
+```
+
+The same results in one table:
+
+```{r}
+Extra_terms = tibble(
+  extra_term = c("age²", "floor²", "district × age", "building type × age",
+                 "district × building type", "parking × log(area)"),
+  F_test_p_value = c(anova(m3, m3_age2)$`Pr(>F)`[2],
+                     anova(m3, m3_floor2)$`Pr(>F)`[2],
+                     anova(m3, m3_dist_age)$`Pr(>F)`[2],
+                     anova(m3, m3_type_age)$`Pr(>F)`[2],
+                     anova(m3, m3_dist_type)$`Pr(>F)`[2],
+                     anova(m3, m3_park_area)$`Pr(>F)`[2]),
+  BIC_change = c(BIC(m3_age2), BIC(m3_floor2), BIC(m3_dist_age),
+                 BIC(m3_type_age), BIC(m3_dist_type), BIC(m3_park_area)) - BIC(m3)
+) %>%
+  mutate(keep = F_test_p_value < 0.05 & BIC_change < 0)
+
+Extra_terms
+write_csv(Extra_terms, "slide7-outputs/extra_terms_tests.csv")
+```
+
+All six are significant, but only four lower the BIC. The two district interactions add
+11 and 22 parameters for very little gain, so we leave them out.
+
+```{r}
+m4 = lm(log(price_m2) ~ age + I(age^2) + log(area_m2) + floor + I(floor^2) + floors_total +
+          rooms + baths + managed + parking + district + building_type + quarter +
+          building_type:age + parking:log(area_m2), data = Train)
+summary(m4)
+```
+
+## Step 7. Model 5: forward selection (extra, ISLR Chapter 6)
+
+**Why:** can a smaller model do as well? `step()` starts with no variables and adds the most
+useful one at each step. `k = log(n)` makes it use the BIC.
+This method was not in the lectures, so we show it as an extra.
+
+```{r}
+m0 = lm(log(price_m2) ~ 1, data = Train)
+m5 = step(m0,
+          scope = ~ age + I(age^2) + log(area_m2) + floor + I(floor^2) + floors_total +
+            rooms + baths + managed + parking + district + building_type + quarter,
+          direction = "forward", k = log(nrow(Train)), trace = 0)
+formula(m5)
+```
+
+## Step 8. Model 6: KNN
+
+**Why:** KNN has no formula. It predicts a home's price from the K most similar homes, so it can
+pick up patterns a regression misses. Small K = very flexible, large K = very smooth (Chapter 2).
+The class used `knn()` for categories (Chapter 4 lab). For a price we use `knn.reg()`, which works the same way.
+
+KNN needs all variables on the same scale, so we standardise them with the **training** mean and sd.
+
+```{r}
+X_train = model.matrix(~ age + area_m2 + floor + floors_total + rooms + baths + managed +
+                         parking + district + building_type + quarter, data = Train)[, -1]
+X_test  = model.matrix(~ age + area_m2 + floor + floors_total + rooms + baths + managed +
+                         parking + district + building_type + quarter, data = Test)[, -1]
+X_train = scale(X_train)
+X_test  = scale(X_test, center = attr(X_train, "scaled:center"),
+                scale = attr(X_train, "scaled:scale"))
+```
+
+We choose K **without touching the test set**: we split the training data again, 80% to fit and
+20% to validate, and try several values of K.
+
+```{r}
+set.seed(42)
+fit_rows = sample(nrow(Train), round(0.8 * nrow(Train)))
+
+Knn_errors = tibble(K = c(1, 3, 5, 10, 20, 50, 100, 200), training_mse = NA, validation_mse = NA)
+for (i in 1:nrow(Knn_errors)) {
+  k = Knn_errors$K[i]
+  pred_fit = knn.reg(X_train[fit_rows, ], X_train[fit_rows, ], y = Train$price_m2[fit_rows], k = k)$pred
+  pred_val = knn.reg(X_train[fit_rows, ], X_train[-fit_rows, ], y = Train$price_m2[fit_rows], k = k)$pred
+  Knn_errors$training_mse[i]   = mean((Train$price_m2[fit_rows] - pred_fit)^2)
+  Knn_errors$validation_mse[i] = mean((Train$price_m2[-fit_rows] - pred_val)^2)
+}
+Knn_errors
+
+best_k = Knn_errors$K[which.min(Knn_errors$validation_mse)]
+best_k
+```
+
+The picture from Chapter 2: training error keeps falling as KNN gets more flexible, but the
+validation error is U-shaped. Too flexible (K = 1) memorises the training data.
+
+```{r}
+ggplot(Knn_errors, aes(x = 1 / K)) +
+  geom_line(aes(y = training_mse, color = "training error"), linewidth = 1) +
+  geom_line(aes(y = validation_mse, color = "validation error"), linewidth = 1) +
+  geom_point(aes(y = training_mse, color = "training error")) +
+  geom_point(aes(y = validation_mse, color = "validation error")) +
+  scale_x_log10() +
+  scale_color_manual(values = c("training error" = "#1f3a5f", "validation error" = "#f47230")) +
+  labs(title = paste("KNN: best K =", best_k), x = "flexibility 1/K (log scale)",
+       y = "mean squared error", color = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+ggsave("slide7-outputs/fig_knn_flexibility.png", width = 7, height = 4.5, bg = "white")
+```
+
+## Step 9. Score all six models on the test set
+
+Now, and only now, we use the 30% test set. The log models predict log(price), so we use `exp()`
+to get back to thousand NT$ per m².
+
+- **RMSE**: the typical error, in thousand NT$ per m². Lower is better.
+- **R²**: the share of the variation in price the model explains. Higher is better.
+
+```{r}
+Predictions = tibble(
+  actual = Test$price_m2,
+  `1 Simple regression`   = predict(m1, Test),
+  `2 Multiple regression` = predict(m2, Test),
+  `3 Log model`           = exp(predict(m3, Test)),
+  `4 Log + curves and interactions` = exp(predict(m4, Test)),
+  `5 Forward selection`   = exp(predict(m5, Test)),
+  `6 KNN`                 = knn.reg(X_train, X_test, y = Train$price_m2, k = best_k)$pred
+)
+
+Train_predictions = tibble(
+  actual = Train$price_m2,
+  `1 Simple regression`   = predict(m1, Train),
+  `2 Multiple regression` = predict(m2, Train),
+  `3 Log model`           = exp(predict(m3, Train)),
+  `4 Log + curves and interactions` = exp(predict(m4, Train)),
+  `5 Forward selection`   = exp(predict(m5, Train)),
+  `6 KNN`                 = knn.reg(X_train, X_train, y = Train$price_m2, k = best_k)$pred
+)
+
+Test_scores = Predictions %>%
+  pivot_longer(-actual, names_to = "model", values_to = "predicted") %>%
+  group_by(model) %>%
+  summarize(test_rmse = sqrt(mean((actual - predicted)^2)),
+            test_r2   = 1 - sum((actual - predicted)^2) / sum((actual - mean(actual))^2))
+
+Train_scores = Train_predictions %>%
+  pivot_longer(-actual, names_to = "model", values_to = "predicted") %>%
+  group_by(model) %>%
+  summarize(train_rmse = sqrt(mean((actual - predicted)^2)),
+            train_r2   = 1 - sum((actual - predicted)^2) / sum((actual - mean(actual))^2))
+
+Scores = left_join(Train_scores, Test_scores, by = "model")
+Scores
+write_csv(Scores, "slide7-outputs/model_scores.csv")
+```
+
+```{r}
+ggplot(Scores, aes(x = test_r2, y = fct_rev(model),
+                   fill = test_r2 == max(test_r2))) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = round(test_r2, 2)), hjust = -0.2) +
+  scale_fill_manual(values = c("FALSE" = "#1f3a5f", "TRUE" = "#f47230")) +
+  expand_limits(x = 0.8) +
+  labs(title = "Share of price explained on the test data (higher is better)",
+       x = "test R²", y = NULL) +
+  theme_minimal()
+ggsave("slide7-outputs/fig_test_r2_by_model.png", width = 8, height = 4, bg = "white")
+```
+
+**Model 4 wins.** It explains the most on homes it has never seen. KNN fits the training data
+better than the test data, and it still does worse than Model 4. We use Model 4 for every number
+in the rest of the presentation.
+
+```{r}
+best_rmse = Scores$test_rmse[Scores$model == "4 Log + curves and interactions"]
+best_rmse                             # typical error, thousand NT$ per m²
+best_rmse / mean(Homes$price_m2)      # as a share of the average price
+```
+
+## Step 10. Check Model 4's assumptions
+
+```{r}
+Resid_m4 = tibble(fitted = fitted(m4), residual = resid(m4))
+
+ggplot(Resid_m4, aes(x = fitted, y = residual)) +
+  geom_point(alpha = 0.15, color = "#1f3a5f") +
+  geom_hline(yintercept = 0, color = "#f47230") +
+  labs(title = "Model 4: residuals vs fitted", x = "fitted values (log)", y = "residuals") +
+  theme_minimal()
+
+# Normal residuals: the middle follows the line, the tails do not.
+# A few homes sell far from the estimate (view, condition, renovation are not in the data).
+ggplot(Resid_m4, aes(sample = residual)) +
+  geom_qq(alpha = 0.3, color = "#1f3a5f") +
+  geom_qq_line(color = "#f47230") +
+  labs(title = "Q-Q plot of Model 4 residuals", x = "theoretical quantiles", y = "residuals") +
+  theme_minimal()
+ggsave("slide7-outputs/fig_qq_plot_model4.png", width = 6, height = 4.5, bg = "white")
+```
+
+## Step 11. Extra checks (Chapter 5)
+
+### Is the result luck of one split? 5-fold cross-validation
+
+We split all the data into 5 parts. Each part takes one turn as the test set, and Model 4 is
+trained on the other 4. If the 5 errors are close, the result is not luck.
+
+```{r}
+set.seed(42)
+fold = sample(rep(1:5, length.out = nrow(Homes)))
+
+Cv = tibble(fold = 1:5, test_rmse = NA, test_r2 = NA)
+for (i in 1:5) {
+  cv_train = Homes[fold != i, ]
+  cv_test  = Homes[fold == i, ]
+  cv_model = lm(formula(m4), data = cv_train)
+  predicted = exp(predict(cv_model, cv_test))
+  Cv$test_rmse[i] = sqrt(mean((cv_test$price_m2 - predicted)^2))
+  Cv$test_r2[i]   = 1 - sum((cv_test$price_m2 - predicted)^2) /
+                        sum((cv_test$price_m2 - mean(cv_test$price_m2))^2)
+}
+Cv
+mean(Cv$test_rmse)
+mean(Cv$test_r2)
+```
+
+### Can it predict the next quarter? A forecast test
+
+The random split mixes all four quarters. A tougher test: train Model 4 on the first three
+quarters only, then predict every sale in the last quarter (Q3 2026), which it has never seen.
+
+```{r}
+Past   = Homes %>% filter(quarter != "Q3/2026")
+Future = Homes %>% filter(quarter == "Q3/2026")
+nrow(Past)
+nrow(Future)
+
+# quarter is left out: the model cannot know a quarter it has never seen
+forecast_model = lm(log(price_m2) ~ age + I(age^2) + log(area_m2) + floor + I(floor^2) +
+                      floors_total + rooms + baths + managed + parking + district +
+                      building_type + building_type:age + parking:log(area_m2), data = Past)
+forecast = exp(predict(forecast_model, Future))
+
+forecast_rmse = sqrt(mean((Future$price_m2 - forecast)^2))
+forecast_r2   = 1 - sum((Future$price_m2 - forecast)^2) /
+                    sum((Future$price_m2 - mean(Future$price_m2))^2)
+forecast_rmse
+forecast_r2
+```
+
+## Summary for the slide
+
+```{r}
+Summary = tibble(
+  check = c("Training sales", "Test sales",
+            "Best model: test R²", "Best model: typical error (thousand NT$ per m²)",
+            "5-fold cross-validation: average R²",
+            "Forecast of Q3 2026 from the three quarters before: R²"),
+  value = c(nrow(Train), nrow(Test),
+            round(Scores$test_r2[Scores$model == "4 Log + curves and interactions"], 3),
+            round(best_rmse, 1),
+            round(mean(Cv$test_r2), 3),
+            round(forecast_r2, 3))
+)
+Summary
+write_csv(Summary, "slide7-outputs/slide7_summary.csv")
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -1,0 +1,235 @@
+---
+title: "Slide 8: Location is the biggest lever"
+subtitle: "How much more you pay for the same apartment in a different district"
+format:
+  html:
+    embed-resources: true
+    toc: true
+execute:
+  warning: false
+  message: false
+---
+
+This notebook backs up the **Location** slide. It answers three questions:
+
+1. **Is location really the biggest lever?** We let forward selection pick the variables in order.
+2. **How much more does the same apartment cost in each district?** From Model 4, everything else held equal.
+3. **What does that mean for a buyer?** How many m² NT$15M buys in each district.
+
+It uses the same clean data, the same 70/30 split and the same Model 4 as the Slide 7 notebook.
+
+## Step 1. Load the clean data and split it (same as Slide 7)
+
+```{r}
+library(tidyverse)
+library(broom)   # tidy(): regression results as a table
+
+Homes = read_csv("../cleaning/taipei_homes_clean.csv", show_col_types = FALSE)
+
+# Categories. Beitou is the base district: every district is compared with Beitou.
+Homes = Homes %>%
+  mutate(district = factor(district),
+         building_type = factor(building_type),
+         quarter = factor(quarter, levels = c("Q4/2025", "Q1/2026", "Q2/2026", "Q3/2026")))
+
+levels(Homes$district)   # Beitou comes first, so it is the base
+
+# The same 70/30 split as Slide 7
+set.seed(42)
+train_rows = sample(nrow(Homes), round(0.7 * nrow(Homes)))
+Train = Homes[train_rows, ]
+Test  = Homes[-train_rows, ]
+nrow(Train)
+
+dir.create("slide8-outputs", showWarnings = FALSE)
+```
+
+## Step 2. A first look: median price by district
+
+These are raw medians. They mix location with everything else (newer buildings, bigger flats),
+so they are **not** yet "the same apartment".
+
+```{r}
+Medians = Homes %>%
+  group_by(district) %>%
+  summarize(sales = n(),
+            median_price_m2 = median(price_m2)) %>%
+  arrange(desc(median_price_m2))
+Medians
+```
+
+## Step 3. Is location the biggest lever?
+
+Forward selection (`step()`) starts with no variables and adds the one that improves the model
+most, then the next one, and so on. The order shows which variable matters most.
+
+```{r}
+m0 = lm(log(price_m2) ~ 1, data = Train)
+m5 = step(m0,
+          scope = ~ age + I(age^2) + log(area_m2) + floor + I(floor^2) + floors_total +
+            rooms + baths + managed + parking + district + building_type + quarter,
+          direction = "forward", k = log(nrow(Train)), trace = 0)
+
+# The order in which the variables were added
+Order = tibble(step = 0:(nrow(m5$anova) - 1),
+               variable_added = m5$anova$Step,
+               BIC = m5$anova$AIC)   # with k = log(n), this column is the BIC
+Order
+write_csv(Order, "slide8-outputs/forward_selection_order.csv")
+```
+
+**District is picked first.** On its own, it explains more of the price than any other variable.
+(Age is picked second. Once district is in, age adds a lot too, which is the next slide.)
+
+To compare directly: how much of the price does each variable explain on its own?
+
+```{r}
+m_district = lm(log(price_m2) ~ district, data = Train)
+m_age      = lm(log(price_m2) ~ age + I(age^2), data = Train)
+m_type     = lm(log(price_m2) ~ building_type, data = Train)
+m_area     = lm(log(price_m2) ~ log(area_m2), data = Train)
+
+On_its_own = tibble(variable = c("district", "building age", "building type", "size"),
+                    r_squared = c(summary(m_district)$r.squared,
+                                  summary(m_age)$r.squared,
+                                  summary(m_type)$r.squared,
+                                  summary(m_area)$r.squared)) %>%
+  arrange(desc(r_squared))
+On_its_own
+write_csv(On_its_own, "slide8-outputs/r_squared_on_its_own.csv")
+```
+
+## Step 4. Same apartment, different district (Model 4)
+
+Model 4 is the best model from Slide 7. Because it uses log(price), a district coefficient `b`
+means the price per m² is `(exp(b) - 1) x 100` percent higher than in Beitou, **with age, size,
+floor, building type, rooms and parking held equal**.
+
+```{r}
+m4 = lm(log(price_m2) ~ age + I(age^2) + log(area_m2) + floor + I(floor^2) + floors_total +
+          rooms + baths + managed + parking + district + building_type + quarter +
+          building_type:age + parking:log(area_m2), data = Train)
+
+Premium = tidy(m4, conf.int = TRUE) %>%
+  filter(str_starts(term, "district")) %>%
+  mutate(district   = str_remove(term, "district"),
+         premium_pct = (exp(estimate) - 1) * 100,
+         low_pct     = (exp(conf.low) - 1) * 100,    # 95% confidence interval
+         high_pct    = (exp(conf.high) - 1) * 100) %>%
+  select(district, premium_pct, low_pct, high_pct, p.value) %>%
+  arrange(desc(premium_pct))
+
+Premium
+write_csv(Premium, "slide8-outputs/district_premium.csv")
+```
+
+```{r}
+ggplot(Premium, aes(x = premium_pct, y = reorder(district, premium_pct),
+                    fill = district == "Da'an")) +
+  geom_col(show.legend = FALSE) +
+  geom_errorbar(aes(xmin = low_pct, xmax = high_pct), width = 0.3, color = "grey30") +
+  geom_text(aes(x = high_pct, label = paste0("+", round(premium_pct), "%")), hjust = -0.2, size = 4.5) +
+  scale_fill_manual(values = c("FALSE" = "#1f3a5f", "TRUE" = "#f47230")) +
+  expand_limits(x = 95) +   # room for the labels
+  labs(title = "Price per m² compared with Beitou, everything else equal",
+       x = "% more than Beitou (lines show the 95% confidence interval)", y = NULL) +
+  theme_minimal(base_size = 13)
+ggsave("slide8-outputs/fig_district_premium.png", width = 8, height = 5, bg = "transparent")
+```
+
+Wanhua's premium is close to 0 and its confidence interval crosses 0: Wanhua and Beitou cost
+about the same. Every other district is significantly more expensive than Beitou.
+
+## Step 5. Is the Da'an number solid? Bootstrap (Chapter 5)
+
+We draw 200 new samples from the training data (with replacement), refit Model 4 on each, and
+look at how much the Da'an premium moves. If it barely moves, it is not a fluke of our sample.
+
+```{r}
+set.seed(1)
+boot_ratio = rep(NA, 200)
+for (i in 1:200) {
+  boot_rows = sample(nrow(Train), replace = TRUE)
+  boot_model = lm(formula(m4), data = Train[boot_rows, ])
+  boot_ratio[i] = exp(coef(boot_model)["districtDa'an"])   # Da'an price / Beitou price
+}
+
+exp(coef(m4)["districtDa'an"])              # our estimate
+quantile(boot_ratio, c(0.025, 0.975))       # 95% bootstrap interval
+```
+
+A Da'an m² costs about 1.8 times a Beitou m², and the bootstrap interval stays close to 1.8.
+
+## Step 6. What NT$15M buys in each district
+
+We predict the price per m² of a **typical apartment** in every district and divide the budget by it.
+Typical = a 30-year-old mid-rise with the median size, floor and rooms of the training data,
+building management, no parking, sold in Q2 2026.
+
+```{r}
+Typical = tibble(district = levels(Homes$district),
+                 building_type = "Mid-rise",
+                 age = 30,
+                 area_m2 = median(Train$area_m2),
+                 floor = median(Train$floor),
+                 floors_total = median(Train$floors_total),
+                 rooms = median(Train$rooms),
+                 baths = median(Train$baths),
+                 managed = 1,
+                 parking = 0,
+                 quarter = "Q2/2026")
+
+Typical$price_m2 = exp(predict(m4, Typical))   # thousand NT$ per m²
+Typical$m2_for_15M = 15000 / Typical$price_m2   # NT$15M = 15,000 thousand NT$
+
+Buys = Typical %>%
+  select(district, price_m2, m2_for_15M) %>%
+  arrange(desc(m2_for_15M))
+Buys
+write_csv(Buys, "slide8-outputs/what_15m_buys.csv")
+
+# How many times more space in Beitou than in Da'an
+Buys$m2_for_15M[Buys$district == "Beitou"] / Buys$m2_for_15M[Buys$district == "Da'an"]
+```
+
+```{r}
+ggplot(Buys, aes(x = m2_for_15M, y = reorder(district, m2_for_15M),
+                 fill = district %in% c("Beitou", "Da'an"))) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = paste(round(m2_for_15M), "m²")), hjust = -0.2, size = 4.5) +
+  scale_fill_manual(values = c("FALSE" = "#1f3a5f", "TRUE" = "#f47230")) +
+  expand_limits(x = 100) +   # room for the labels
+  labs(title = "What NT$15M buys: a 30-year-old mid-rise apartment",
+       x = "m² (parking not included)", y = NULL) +
+  theme_minimal(base_size = 13)
+ggsave("slide8-outputs/fig_what_15m_buys.png", width = 8, height = 5, bg = "transparent")
+```
+
+## Summary for the slide
+
+```{r}
+Summary = tibble(
+  number = c("First variable picked by forward selection",
+             "Da'an premium vs Beitou (%)",
+             "Zhongzheng premium (%)",
+             "Songshan premium (%)",
+             "Xinyi premium (%)",
+             "m² for NT$15M in Beitou",
+             "m² for NT$15M in Da'an",
+             "Space ratio Beitou / Da'an",
+             "Bootstrap 95% interval for the ratio, low",
+             "Bootstrap 95% interval for the ratio, high"),
+  value = c(str_remove(Order$variable_added[2], "\\+ "),
+            round(Premium$premium_pct[Premium$district == "Da'an"]),
+            round(Premium$premium_pct[Premium$district == "Zhongzheng"]),
+            round(Premium$premium_pct[Premium$district == "Songshan"]),
+            round(Premium$premium_pct[Premium$district == "Xinyi"]),
+            round(Buys$m2_for_15M[Buys$district == "Beitou"]),
+            round(Buys$m2_for_15M[Buys$district == "Da'an"]),
+            round(Buys$m2_for_15M[Buys$district == "Beitou"] / Buys$m2_for_15M[Buys$district == "Da'an"], 2),
+            round(quantile(boot_ratio, 0.025), 2),
+            round(quantile(boot_ratio, 0.975), 2))
+)
+Summary
+write_csv(Summary, "slide8-outputs/slide8_summary.csv")
+```

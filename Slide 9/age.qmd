@@ -1,0 +1,258 @@
+---
+title: "Slide 9: Age costs a lot early, then almost nothing"
+subtitle: "How building age and building type change the price"
+format:
+  html:
+    embed-resources: true
+    toc: true
+execute:
+  warning: false
+  message: false
+---
+
+This notebook backs up the **Age** slide. It answers three questions:
+
+1. **Does price fall in a straight line as a building gets older?** No, and we test it.
+2. **How fast does the price fall at 5, 30 and 50 years?** And when has most of the drop already happened?
+3. **Are old walk-ups always cheap?** We compare a walk-up with a high-rise of the same age.
+
+It uses the same clean data, the same 70/30 split and the same Model 4 as Slides 7 and 8.
+
+## Step 1. Load the clean data and split it (same as Slide 7)
+
+```{r}
+library(tidyverse)
+
+Homes = read_csv("../cleaning/taipei_homes_clean.csv", show_col_types = FALSE)
+
+Homes = Homes %>%
+  mutate(district = factor(district),
+         building_type = factor(building_type),
+         quarter = factor(quarter, levels = c("Q4/2025", "Q1/2026", "Q2/2026", "Q3/2026")))
+
+set.seed(42)
+train_rows = sample(nrow(Homes), round(0.7 * nrow(Homes)))
+Train = Homes[train_rows, ]
+Test  = Homes[-train_rows, ]
+
+dir.create("slide9-outputs", showWarnings = FALSE)
+```
+
+## Step 2. How old are the buildings?
+
+Each building type has a very different age range. Walk-ups (公寓) are almost all old,
+high-rises are mostly newer. This matters when we compare them.
+
+```{r}
+Homes %>%
+  group_by(building_type) %>%
+  summarize(sales = n(),
+            youngest = min(age),
+            median_age = median(age),
+            oldest = max(age))
+
+ggplot(Homes, aes(x = age, fill = building_type)) +
+  geom_histogram(binwidth = 2, position = "identity", alpha = 0.6) +
+  scale_fill_manual(values = c("High-rise" = "#1f3a5f", "Mid-rise" = "#8fb3d9", "Walk-up" = "#f47230")) +
+  labs(title = "Building age at sale, by building type", x = "building age (years)",
+       y = "number of sales", fill = NULL) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "bottom")
+ggsave("slide9-outputs/fig_age_by_type.png", width = 8, height = 4.5, bg = "transparent")
+
+# Very few buildings are older than 60, so the end of any age curve rests on little data
+mean(Homes$age > 60)
+```
+
+## Step 3. Is the age effect a straight line? (F-test, Chapter 3 lab)
+
+Model 3 has age as a straight line. We add age² (a curve) and building type × age (a different
+age effect per building type) and test each with `anova()`, like `I(lstat^2)` in the Chapter 3 lab.
+
+```{r}
+m3 = lm(log(price_m2) ~ age + log(area_m2) + floor + floors_total + rooms + baths + managed +
+          parking + district + building_type + quarter, data = Train)
+
+m3_curve = update(m3, . ~ . + I(age^2))
+m3_type  = update(m3, . ~ . + building_type:age)
+
+anova(m3, m3_curve)   # is the curve better than a straight line?
+anova(m3, m3_type)    # does age matter differently for each building type?
+```
+
+Both p-values are tiny: the age effect is a **curve**, and it is **different for each building
+type**. Both terms are in Model 4.
+
+## Step 4. Model 4
+
+```{r}
+m4 = lm(log(price_m2) ~ age + I(age^2) + log(area_m2) + floor + I(floor^2) + floors_total +
+          rooms + baths + managed + parking + district + building_type + quarter +
+          building_type:age + parking:log(area_m2), data = Train)
+summary(m4)$r.squared
+```
+
+## Step 5. The age curve for a typical apartment
+
+We predict the price per m² of a typical Da'an mid-rise at every age from 0 to 60.
+Typical = the median size, floor and rooms of the training data, building management, no parking, Q2 2026.
+
+```{r}
+Age_curve = tibble(age = 0:60,
+                   district = "Da'an",
+                   building_type = "Mid-rise",
+                   area_m2 = median(Train$area_m2),
+                   floor = median(Train$floor),
+                   floors_total = median(Train$floors_total),
+                   rooms = median(Train$rooms),
+                   baths = median(Train$baths),
+                   managed = 1,
+                   parking = 0,
+                   quarter = "Q2/2026")
+
+Age_curve$price_m2 = exp(predict(m4, Age_curve))   # thousand NT$ per m²
+
+Age_points = Age_curve %>% filter(age %in% c(0, 30, 50))
+Age_points %>% select(age, price_m2)
+write_csv(Age_curve %>% select(age, price_m2), "slide9-outputs/age_curve_daan_midrise.csv")
+```
+
+```{r}
+ggplot(Age_curve, aes(x = age, y = price_m2)) +
+  geom_line(color = "#1f3a5f", linewidth = 1.3) +
+  geom_point(data = Age_points, color = "#f47230", size = 3.5) +
+  geom_text(data = Age_points, aes(label = round(price_m2)), vjust = -1.2, size = 4.5) +
+  expand_limits(y = c(250, 480)) +
+  labs(title = "Predicted price of a typical Da'an mid-rise apartment by age",
+       x = "building age (years)", y = "thousand NT$ per m²") +
+  theme_minimal(base_size = 13)
+ggsave("slide9-outputs/fig_age_curve.png", width = 8, height = 4.8, bg = "transparent")
+```
+
+### How much of the drop has already happened?
+
+From new to 50 years old, the price falls from about 444 to about 288. How much of that drop
+has already happened by 25, 30 and 40 years?
+
+```{r}
+price_new = Age_curve$price_m2[Age_curve$age == 0]
+price_50  = Age_curve$price_m2[Age_curve$age == 50]
+total_drop = price_new - price_50
+
+Already_happened = Age_curve %>%
+  filter(age %in% c(10, 20, 25, 30, 40)) %>%
+  mutate(share_of_drop_done = (price_new - price_m2) / total_drop * 100) %>%
+  select(age, price_m2, share_of_drop_done)
+Already_happened
+write_csv(Already_happened, "slide9-outputs/share_of_drop_done.csv")
+```
+
+## Step 6. How fast does the price fall each year?
+
+We compare a typical high-rise at age 5 with the same high-rise at age 6, then 30 with 31 and
+50 with 51.
+
+```{r}
+Yearly = tibble(age = c(5, 6, 30, 31, 50, 51),
+                district = "Da'an",
+                building_type = "High-rise",
+                area_m2 = median(Train$area_m2),
+                floor = median(Train$floor),
+                floors_total = median(Train$floors_total),
+                rooms = median(Train$rooms),
+                baths = median(Train$baths),
+                managed = 1,
+                parking = 0,
+                quarter = "Q2/2026")
+Yearly$price_m2 = exp(predict(m4, Yearly))
+
+Yearly_change = tibble(
+  at_age = c(5, 30, 50),
+  change_per_year_pct = c((Yearly$price_m2[2] / Yearly$price_m2[1] - 1) * 100,
+                          (Yearly$price_m2[4] / Yearly$price_m2[3] - 1) * 100,
+                          (Yearly$price_m2[6] / Yearly$price_m2[5] - 1) * 100)
+)
+Yearly_change
+write_csv(Yearly_change, "slide9-outputs/yearly_change.csv")
+```
+
+## Step 7. Are old walk-ups always cheap?
+
+We compare a walk-up with a high-rise that is the same in every other way (same district,
+size, floor, age). We only look at ages where walk-ups are common in the data: the middle 96%
+of walk-ups are between these ages.
+
+```{r}
+Walkups = Homes %>% filter(building_type == "Walk-up")
+quantile(Walkups$age, c(0.02, 0.98))
+```
+
+```{r}
+Walkup = tibble(age = rep(36:58, 2),
+                building_type = rep(c("Walk-up", "High-rise"), each = 23),
+                district = "Da'an",
+                area_m2 = median(Train$area_m2),
+                floor = median(Train$floor),
+                floors_total = median(Train$floors_total),
+                rooms = median(Train$rooms),
+                baths = median(Train$baths),
+                managed = 1,
+                parking = 0,
+                quarter = "Q2/2026")
+Walkup$price_m2 = exp(predict(m4, Walkup))
+
+Walkup_gap = Walkup %>%
+  select(age, building_type, price_m2) %>%
+  pivot_wider(names_from = building_type, values_from = price_m2) %>%
+  mutate(walkup_vs_highrise_pct = (`Walk-up` / `High-rise` - 1) * 100)
+
+Walkup_gap %>% filter(age %in% c(40, 45, 50, 55))
+write_csv(Walkup_gap, "slide9-outputs/walkup_vs_highrise.csv")
+```
+
+```{r}
+Gap_points = Walkup_gap %>% filter(age %in% c(40, 50))
+
+ggplot(Walkup_gap, aes(x = age, y = walkup_vs_highrise_pct)) +
+  geom_hline(yintercept = 0, color = "grey50") +
+  geom_line(color = "#1f3a5f", linewidth = 1.3) +
+  geom_point(data = Gap_points, color = "#f47230", size = 3.5) +
+  geom_text(data = Gap_points, aes(label = paste0(round(walkup_vs_highrise_pct), "%")),
+            vjust = 2, size = 4.5) +
+  labs(title = "Walk-up price compared with a high-rise of the same age",
+       x = "building age (years)", y = "% difference in price per m²") +
+  theme_minimal(base_size = 13)
+ggsave("slide9-outputs/fig_walkup_gap.png", width = 8, height = 4.8, bg = "transparent")
+```
+
+At 40 years a walk-up is clearly cheaper. By the mid-50s the gap is almost gone.
+This is **consistent with** buyers paying for the land under old walk-ups and the chance of
+redevelopment (都更), but our data cannot prove the reason.
+
+## Summary for the slide
+
+```{r}
+Summary = tibble(
+  number = c("Price of a new Da'an mid-rise (thousand NT$/m²)",
+             "Price at 30 years",
+             "Price at 50 years",
+             "Share of the 0-50 year drop already done by 30 years (%)",
+             "Share already done by 40 years (%)",
+             "Change per year at 5 years (%)",
+             "Change per year at 30 years (%)",
+             "Change per year at 50 years (%)",
+             "Walk-up vs high-rise at 40 years (%)",
+             "Walk-up vs high-rise at 50 years (%)",
+             "Share of buildings older than 60 years (%)"),
+  value = c(round(price_new),
+            round(Age_curve$price_m2[Age_curve$age == 30]),
+            round(price_50),
+            round(Already_happened$share_of_drop_done[Already_happened$age == 30]),
+            round(Already_happened$share_of_drop_done[Already_happened$age == 40]),
+            round(Yearly_change$change_per_year_pct, 1),
+            round(Gap_points$walkup_vs_highrise_pct),
+            round(mean(Homes$age > 60) * 100, 1))
+)
+Summary
+write_csv(Summary, "slide9-outputs/slide9_summary.csv")
+```
